@@ -1,9 +1,15 @@
-import { FieldValue, getFirestore, type Timestamp } from 'firebase-admin/firestore';
+import {
+  type DocumentReference,
+  FieldValue,
+  getFirestore,
+  type Timestamp,
+} from 'firebase-admin/firestore';
 
 import type { Usage } from '../services/anthropic.js';
 
 const syncDoc = () => getFirestore().doc('sync/gmail');
 const processedDoc = (id: string) => getFirestore().doc(`processed/${id}`);
+const eventDoc = (id: string) => getFirestore().doc(`events/${id}`);
 
 const usageDoc = (day: string) => getFirestore().doc(`usage/${day}`);
 
@@ -16,7 +22,7 @@ export async function saveHistoryId(historyId: string): Promise<void> {
   await syncDoc().set({ historyId, updatedAt: FieldValue.serverTimestamp() }, { merge: true });
 }
 
-// Handler timeout is 120s, so an older claim means the instance died mid-flight
+// Handler timeouts are below this, so an older claim means the instance died mid-flight
 const STALE_CLAIM_MS = 5 * 60_000;
 // Pub/Sub retry has no built-in cap, so count attempts per message
 export const MAX_ATTEMPTS = 5;
@@ -24,8 +30,15 @@ export const MAX_ATTEMPTS = 5;
 export type ClaimResult = 'claimed' | 'duplicate' | 'exhausted';
 
 export async function claimMessage(messageId: string): Promise<ClaimResult> {
-  const ref = processedDoc(messageId);
+  return claim(processedDoc(messageId));
+}
 
+/** Event creation has its own claim, so its retries never touch the triage of the email. */
+export async function claimEvent(messageId: string): Promise<ClaimResult> {
+  return claim(eventDoc(messageId));
+}
+
+async function claim(ref: DocumentReference): Promise<ClaimResult> {
   return getFirestore().runTransaction(async (tx): Promise<ClaimResult> => {
     const snap = await tx.get(ref);
     let attempts = 0;
@@ -58,7 +71,19 @@ export async function completeMessage(
   messageId: string,
   result: Record<string, unknown>,
 ): Promise<void> {
-  await processedDoc(messageId).set(
+  await complete(processedDoc(messageId), result);
+}
+
+/** Also serves as the log of why an event was or was not created. */
+export async function completeEvent(
+  messageId: string,
+  result: Record<string, unknown>,
+): Promise<void> {
+  await complete(eventDoc(messageId), result);
+}
+
+async function complete(ref: DocumentReference, result: Record<string, unknown>): Promise<void> {
+  await ref.set(
     { status: 'done', ...result, doneAt: FieldValue.serverTimestamp() },
     { merge: true },
   );
@@ -66,8 +91,16 @@ export async function completeMessage(
 
 /** Keeps the attempt count so the next delivery can be capped. */
 export async function failMessage(messageId: string, err: unknown): Promise<void> {
+  await fail(processedDoc(messageId), err);
+}
+
+export async function failEvent(messageId: string, err: unknown): Promise<void> {
+  await fail(eventDoc(messageId), err);
+}
+
+async function fail(ref: DocumentReference, err: unknown): Promise<void> {
   const error = err instanceof Error ? err.message : String(err);
-  await processedDoc(messageId).set({ status: 'failed', error }, { merge: true });
+  await ref.set({ status: 'failed', error }, { merge: true });
 }
 
 /** One processed/{messageId} document, as read back for the weekly summary. */
@@ -114,6 +147,7 @@ export async function recordUsage(usage: Usage): Promise<void> {
     outputTokens: FieldValue.increment(usage.outputTokens),
     cacheWriteTokens: FieldValue.increment(usage.cacheWriteTokens),
     cacheReadTokens: FieldValue.increment(usage.cacheReadTokens),
+    webSearches: FieldValue.increment(usage.webSearches),
     // A call without a known price is counted apart, so costUsd is never silently too low
     ...(usage.costUsd === null
       ? { unpricedCalls: FieldValue.increment(1) }

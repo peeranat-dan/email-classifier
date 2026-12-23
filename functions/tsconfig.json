@@ -10,6 +10,7 @@
     "sourceMap": true,
     "strict": true,
     "target": "es2017",
+    "lib": ["es2022"],
     "skipLibCheck": true
   },
   "compileOnSave": true,

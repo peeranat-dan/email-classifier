@@ -1,9 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import { params } from '../config.js';
 import * as db from '../db/firestore.js';
 import * as gmail from '../services/gmail.js';
+import { messageLink } from './message-link.js';
 import { HISTORY_WEEKS, type Recommendation, recommend } from './recommendations.js';
 
 /** The classifier skips mail from the mailbox itself with this subject prefix. */
@@ -203,9 +203,7 @@ function group(title: string, records: db.ProcessedRecord[]): string {
     : '';
   const items = records
     .map((r) => {
-      const link = `https://mail.google.com/mail/?authuser=${encodeURIComponent(
-        params.gmailAddress.value(),
-      )}#all/${encodeURIComponent(r.id)}`;
+      const link = messageLink(r.id);
       const why = r.status === 'failed' ? r.error : r.reason;
       const confidence =
         r.confidence === undefined

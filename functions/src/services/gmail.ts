@@ -1,6 +1,8 @@
-import { auth, gmail as createGmail, type gmail_v1 } from '@googleapis/gmail';
+import { gmail as createGmail, type gmail_v1 } from '@googleapis/gmail';
 
-import { params, secrets } from '../config.js';
+import { params } from '../config.js';
+import { htmlToText } from './email-text.js';
+import { googleAuth, isStatus } from './google-auth.js';
 
 export interface EmailSummary {
   id: string;
@@ -16,12 +18,7 @@ export interface EmailSummary {
 let client: gmail_v1.Gmail | undefined;
 
 function gmail(): gmail_v1.Gmail {
-  if (!client) {
-    const oauth = new auth.OAuth2(params.gmailClientId.value(), secrets.gmailClientSecret.value());
-    oauth.setCredentials({ refresh_token: secrets.gmailRefreshToken.value() });
-    client = createGmail({ version: 'v1', auth: oauth });
-  }
-  return client;
+  return (client ??= createGmail({ version: 'v1', auth: googleAuth() }));
 }
 
 export async function watch(topicName: string): Promise<{ historyId: string; expiresAt: Date }> {
@@ -81,9 +78,7 @@ export async function getEmail(messageId: string): Promise<EmailSummary | null> 
       metadataHeaders: ['From', 'Subject', 'List-Unsubscribe'],
     });
 
-    const headers = res.data.payload?.headers ?? [];
-    const header = (name: string) =>
-      headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
+    const header = (name: string) => findHeader(res.data.payload, name);
 
     return {
       id: messageId,
@@ -93,6 +88,32 @@ export async function getEmail(messageId: string): Promise<EmailSummary | null> 
       snippet: res.data.snippet ?? '',
       labelIds: res.data.labelIds ?? [],
       hasListUnsubscribe: header('List-Unsubscribe') !== '',
+    };
+  } catch (err) {
+    if (isStatus(err, 404)) return null;
+    throw err;
+  }
+}
+
+export interface EmailContent {
+  fromAddress: string;
+  subject: string;
+  receivedAt: Date;
+  body: string;
+}
+
+/** The email with its full body as plain text; null when it was deleted before we got to it. */
+export async function getEmailContent(messageId: string): Promise<EmailContent | null> {
+  try {
+    const res = await gmail().users.messages.get({ userId: 'me', id: messageId, format: 'full' });
+    const { payload, internalDate } = res.data;
+    // The plain text part is often only a "view this in HTML" stub, so HTML comes first
+    const html = findBody(payload, 'text/html');
+    return {
+      fromAddress: extractAddress(findHeader(payload, 'From')),
+      subject: findHeader(payload, 'Subject'),
+      receivedAt: new Date(Number(internalDate)),
+      body: (html && htmlToText(html)) || findBody(payload, 'text/plain'),
     };
   } catch (err) {
     if (isStatus(err, 404)) return null;
@@ -211,12 +232,25 @@ function cacheLabel(name: string, id: string): string {
   return id;
 }
 
+function findHeader(payload: gmail_v1.Schema$MessagePart | undefined, name: string): string {
+  const headers = payload?.headers ?? [];
+  return headers.find((h) => h.name?.toLowerCase() === name.toLowerCase())?.value ?? '';
+}
+
+/** Decoded content of the first inline part of this type, searching nested parts. */
+function findBody(part: gmail_v1.Schema$MessagePart | undefined, mimeType: string): string {
+  if (!part) return '';
+  if (part.mimeType === mimeType && !part.filename && part.body?.data) {
+    return Buffer.from(part.body.data, 'base64url').toString('utf8');
+  }
+  for (const child of part.parts ?? []) {
+    const body = findBody(child, mimeType);
+    if (body) return body;
+  }
+  return '';
+}
+
 function extractAddress(from: string): string {
   const match = /<([^>]+)>/.exec(from);
   return (match?.[1] ?? from).trim().toLowerCase();
-}
-
-function isStatus(err: unknown, status: number): boolean {
-  const e = err as { status?: number; code?: number | string };
-  return e?.status === status || Number(e?.code) === status;
 }
