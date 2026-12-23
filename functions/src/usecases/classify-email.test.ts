@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import * as db from '../db/firestore.js';
 import * as anthropic from '../services/anthropic.js';
 import * as gmail from '../services/gmail.js';
+import * as pubsub from '../services/pubsub.js';
 import { classifyEmail } from './classify-email.js';
 
 // Deploy-time params, replaced by plain values each test can change
@@ -23,6 +24,7 @@ vi.mock('../config.js', () => ({
 vi.mock('../db/firestore.js');
 vi.mock('../services/anthropic.js');
 vi.mock('../services/gmail.js');
+vi.mock('../services/pubsub.js');
 
 const MESSAGE_ID = 'msg-1';
 const THREAD_ID = 'thread-1';
@@ -52,14 +54,16 @@ const USAGE: anthropic.Usage = {
   outputTokens: 50,
   cacheWriteTokens: 0,
   cacheReadTokens: 0,
+  webSearches: 0,
   costUsd: 0.000085,
 };
 
-function llmSays(category: anthropic.Category, confidence = 0.95) {
+function llmSays(category: anthropic.Category, confidence = 0.95, registration = false) {
   vi.mocked(anthropic.classifyEmail).mockResolvedValue({
     category,
     confidence,
     reason: 'because',
+    registration,
     usage: USAGE,
   });
 }
@@ -360,6 +364,30 @@ describe('classifyEmail', () => {
         MESSAGE_ID,
         expect.objectContaining({ outcome: 'kept', label: 'AI/WouldArchive' }),
       );
+    });
+  });
+
+  describe('event registrations', () => {
+    it('requests a calendar event, even when the email itself is archived', async () => {
+      llmSays('archive', 0.95, true);
+
+      await classifyEmail(MESSAGE_ID);
+
+      expect(pubsub.publishCreateEventRequest).toHaveBeenCalledExactlyOnceWith(MESSAGE_ID);
+      expect(db.completeMessage).toHaveBeenCalledWith(
+        MESSAGE_ID,
+        expect.objectContaining({ outcome: 'archived', registration: true }),
+      );
+    });
+
+    it('requests nothing for any other email', async () => {
+      llmSays('important');
+
+      await classifyEmail(MESSAGE_ID);
+
+      expect(pubsub.publishCreateEventRequest).not.toHaveBeenCalled();
+      // Firestore rejects undefined, so the field must be absent
+      expect(vi.mocked(db.completeMessage).mock.calls[0][1]).not.toHaveProperty('registration');
     });
   });
 

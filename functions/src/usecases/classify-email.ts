@@ -1,9 +1,9 @@
-import * as logger from 'firebase-functions/logger';
-
 import { params } from '../config.js';
 import * as db from '../db/firestore.js';
 import * as anthropic from '../services/anthropic.js';
 import * as gmail from '../services/gmail.js';
+import * as pubsub from '../services/pubsub.js';
+import { recordUsage } from './record-usage.js';
 import { IGNORE_RULES, matchRule, RULES } from './rules.js';
 import { SUMMARY_SUBJECT_PREFIX } from './weekly-summary.js';
 
@@ -28,6 +28,8 @@ interface Decision {
   markRead: boolean;
   reason: string;
   confidence?: number;
+  /** Set when the email confirms a registration, so a calendar event may be created from it. */
+  registration?: true;
   usage?: anthropic.Usage;
 }
 
@@ -70,6 +72,8 @@ export async function classifyEmail(messageId: string) {
       archive: decision.archive,
       markRead: decision.markRead,
     });
+
+    if (decision.registration) await pubsub.publishCreateEventRequest(messageId);
 
     await db.completeMessage(messageId, {
       from: email.fromAddress,
@@ -114,6 +118,8 @@ async function decide(email: gmail.EmailSummary): Promise<Decision> {
     reason: result.reason,
     confidence: result.confidence,
     usage: result.usage,
+    // Left out rather than undefined, which Firestore rejects
+    ...(result.registration && { registration: true as const }),
   } as const;
 
   if (result.confidence < Number(params.minConfidence.value())) {
@@ -127,15 +133,6 @@ async function decide(email: gmail.EmailSummary): Promise<Decision> {
       return { ...base, label: LABELS.read, archive: false, markRead: false };
     case 'archive':
       return { ...base, label: LABELS.archived, archive: true, markRead: true };
-  }
-}
-
-/** Recorded right after the call, so a later failure and retry still counts both calls. */
-async function recordUsage(usage: anthropic.Usage): Promise<void> {
-  try {
-    await db.recordUsage(usage);
-  } catch (err) {
-    logger.warn('Failed to record LLM usage', { usage, err }); // tracking must not block triage
   }
 }
 
